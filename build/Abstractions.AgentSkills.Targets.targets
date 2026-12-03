@@ -1,0 +1,855 @@
+﻿<Project>
+  <!--
+    Copies the agent skills of the Abstractions and Herreruud.Framework packages into the project that uses them, when the project asks for it. No agent
+    looks in the package cache of NuGet, so the skills have to be in the repository where the agent works. Nothing is copied unless AbstractionsAgentSkills
+    or HerreruudAgentSkills is set.
+
+      AbstractionsAgentSkills         claude, agents, or both (claude;agents), or all.
+                                        claude: .claude/skills, which Claude Code reads
+                                        agents: .agents/skills, which GitHub Copilot and other agents read
+      AbstractionsAgentSkillsRoot     The folder that has .claude and .agents. The folder of the project by default. Set it in the root Directory.Build.props
+                                      to $(MSBuildThisFileDirectory), so that the agent finds the skills wherever it is started in the repository.
+      AbstractionsAgentSkillsExclude  Skills not to copy, by their names, separated by ; (as abstractions-conventions-application in a library).
+      AbstractionsAgentSkillsOnBuildServer
+                                      true to copy on a build server and in a container build too (TF_BUILD, CI, DOTNET_RUNNING_IN_CONTAINER), where the
+                                      step copies nothing by default, as no one commits the copies there: as a test of the step that runs in a pipeline.
+
+    HerreruudAgentSkills and HerreruudAgentSkillsRoot are the same properties under their first names, which the packages read before the rebranding to
+    Abstractions, and still do. Where both names are set, the Abstractions name wins.
+
+    The step keeps lists of the files it wrote, one for each project that copies, in .abstractions-agent-skills/<project> in the skills folder
+    (.claude/skills/.abstractions-agent-skills/ and .agents/skills/.abstractions-agent-skills/, which also hold .tmp/, its temporary files, and
+    .sources/, where each project copies each skill from), and deletes what the project's list had and the project no
+    longer has, unless another project's list has it: a skill that a new version of a package removes or renames goes from the repository too, whatever the
+    order in which the projects build. It deletes only what it wrote itself, never a skill put there by hand. The lists are left out of git (.gitignore),
+    as every build writes them again; the skills are committed. A project that is removed, or that no longer uses a package with skills, leaves its list:
+    delete it (its record in .sources/ goes by itself, once its restore's file is gone).
+
+    The layout of the lists is a contract between the versions of this step: NuGet takes the lowest version that each project's packages allow, so the
+    projects of one repository can run different versions of it, on the same folder. A folder of lists, a file for each project named after it, a path in
+    the skills folder on each line, with the separator of the machine (\ on Windows, / on Linux and macOS; the lists are not committed, so they stay on the
+    machine that wrote them). A later version reads and writes that; CopyStepCoexistenceTests builds it next to published versions.
+
+    A package with skills adds them to AbstractionsAgentSkillFile, or to HerreruudAgentSkillFile, the item's first name, which the older copies of the step
+    read (in a build file of its own, with the path of its skills folder), and depends on this package, whose step copies the skills of all the packages that
+    the project uses, also of those that it gets through another one. Packages released before this package carry a copy of an older version of this file,
+    whose target is HerreruudCopyAgentSkills: this step runs before it, and then clears the two settings, so that the older target, whichever copy defines
+    it, does nothing. AbstractionsAgentSkillsRequested keeps what was asked for: a package's own targets that run later check it, not the two settings. The
+    item and the properties below are those of the older copies, unchanged, so that the older copies' skills are copied too.
+  -->
+  <!-- The path is written in the item, and not in a property: the properties of all the copies are evaluated before the items, so a property would have the value of the last copy -->
+  <ItemGroup>
+    <HerreruudAgentSkillFile Include="$([MSBuild]::EnsureTrailingSlash('$([MSBuild]::ValueOrDefault('$(HerreruudSkillsSource)', '$(MSBuildThisFileDirectory)..\skills'))'))**\*" />
+  </ItemGroup>
+
+  <!--
+    Copies the skills' files (Files, each with its Path in the skills folder) into DestinationFolder: a file whose copy has the same content is left alone,
+    also when only its line endings differ (a package that ships its skills with LF, a repository that checks them out with CRLF: .gitattributes), so that
+    a build does not rewrite a copy that git would show as changed: a CR before an LF is left out of the comparison, and no other byte, so that a file that
+    is not text (an image) is compared exactly; and a file that another project is writing at the same moment (the projects of a repository copy the same skills, in parallel in a solution build) is
+    waited for, and tried again, without a warning, for up to ten seconds. Copy, the task of MSBuild, warns of every retry (MSB3026).
+    A file that is written gets the line endings that git wants for it in the repository (its attributes eol and text, as .gitattributes sets them:
+    `.claude/skills/** text=auto eol=crlf` in the conventions' template), so that a fresh copy is not shown as changed by git where only its line endings
+    differ from the package's (maps3, 1.0.0-rc.1: every skill after deleting .claude/skills and building). Git is asked once, for the files that are
+    written, and not at all when none is; without git, outside a repository, for a file that is not text (-text, or a NUL in its first 8000 bytes, as git
+    decides), or without eol, the file is written as the package has it. C# 7.3, as the MSBuild of Visual Studio, on .NET Framework, compiles it too.
+  -->
+  <UsingTask TaskName="AbstractionsCopyAgentSkillFiles" TaskFactory="RoslynCodeTaskFactory" AssemblyFile="$(MSBuildToolsPath)\Microsoft.Build.Tasks.Core.dll">
+    <ParameterGroup>
+      <Files ParameterType="Microsoft.Build.Framework.ITaskItem[]" Required="true" />
+      <DestinationFolder ParameterType="System.String" Required="true" />
+    </ParameterGroup>
+    <Task>
+      <Using Namespace="System" />
+      <Using Namespace="System.Collections.Generic" />
+      <Using Namespace="System.Diagnostics" />
+      <Using Namespace="System.IO" />
+      <Using Namespace="System.Linq" />
+      <Using Namespace="System.Text" />
+      <Using Namespace="System.Threading" />
+      <Code Type="Fragment" Language="cs"><![CDATA[
+// the step writes its paths with \, which Copy turned into / on Linux and macOS itself: a File.Copy to "skill\SKILL.md" there is one file of that name
+var folder = DestinationFolder.Replace('\\', Path.DirectorySeparatorChar);
+
+// the files whose copy is not the same: their sources, and their paths in the skills folder, with /, as git takes them
+var sources = new List<string>();
+var paths = new List<string>();
+foreach (var file in Files)
+{
+    var source = file.GetMetadata("FullPath");
+    var path = file.GetMetadata("Path").Replace('\\', '/');
+    if (!Retried(() => Same(source, DestinationOf(path))))
+    {
+        sources.Add(source);
+        paths.Add(path);
+    }
+}
+
+// the attributes eol and text of those files, from git, in the skills folder; none without git, or outside a repository
+var eol = new Dictionary<string, string>();
+var text = new Dictionary<string, string>();
+if (paths.Count > 0)
+{
+    try
+    {
+        Directory.CreateDirectory(folder);
+        var start = new ProcessStartInfo("git", "check-attr -z --stdin eol text")
+        {
+            WorkingDirectory = folder,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            StandardOutputEncoding = new UTF8Encoding(false),
+        };
+        using (var git = Process.Start(start))
+        {
+            var output = git.StandardOutput.ReadToEndAsync();
+            var errors = git.StandardError.ReadToEndAsync();
+            foreach (var path in paths)
+            {
+                git.StandardInput.Write(path);
+                git.StandardInput.Write('\0');
+            }
+            git.StandardInput.Close();
+            if (git.WaitForExit(10000) && git.ExitCode == 0)
+            {
+                // path NUL attribute NUL value NUL, for each path and attribute
+                var parts = output.Result.Split('\0');
+                for (var i = 0; i + 2 < parts.Length; i += 3)
+                    (parts[i + 1] == "eol" ? eol : text)[parts[i]] = parts[i + 2];
+            }
+            else
+            {
+                Log.LogMessage(MessageImportance.Low, "Git did not give the line endings of the agent skills' files in " + folder + ", which are written as their packages have them: " + (git.HasExited ? errors.Result.Trim() : "it took more than ten seconds"));
+            }
+        }
+    }
+    catch (Exception exception) when (exception is System.ComponentModel.Win32Exception || exception is InvalidOperationException || exception is IOException)
+    {
+        Log.LogMessage(MessageImportance.Low, "Without git, the agent skills' files are written as their packages have them: " + exception.Message);
+    }
+}
+
+for (var i = 0; i < sources.Count; i++)
+{
+    var source = sources[i];
+    var path = paths[i];
+    var destination = DestinationOf(path);
+    Retried(() =>
+    {
+        // another project of the repository may have written it in the meantime
+        if (Same(source, destination))
+            return true;
+
+        Directory.CreateDirectory(Path.GetDirectoryName(destination));
+        File.WriteAllBytes(destination, ForRepository(File.ReadAllBytes(source), path));
+        return true;
+    });
+}
+
+string DestinationOf(string path) => Path.Combine(folder, path.Replace('/', Path.DirectorySeparatorChar));
+
+// the same content, with LF for each CRLF: a copy that differs only in its line endings is the same
+bool Same(string source, string destination)
+    => File.Exists(destination) && WithLf(File.ReadAllBytes(destination)).SequenceEqual(WithLf(File.ReadAllBytes(source)));
+
+// an action on a file that another project may be writing at the same moment, tried again for up to ten seconds
+bool Retried(Func<bool> action)
+{
+    for (var attempt = 1; ; attempt++)
+    {
+        try
+        {
+            return action();
+        }
+        catch (IOException) when (attempt < 100)
+        {
+            Thread.Sleep(100);
+        }
+        catch (UnauthorizedAccessException) when (attempt < 100)
+        {
+            Thread.Sleep(100);
+        }
+    }
+}
+
+// the bytes with the line endings that git wants for the file: CRLF for eol=crlf, LF for eol=lf, and as they are for a file that is not text or has no eol
+byte[] ForRepository(byte[] bytes, string path)
+{
+    string wanted, kind;
+    if (!eol.TryGetValue(path, out wanted) || (wanted != "crlf" && wanted != "lf") || (text.TryGetValue(path, out kind) && kind == "unset"))
+        return bytes;
+    for (var i = 0; i < bytes.Length && i < 8000; i++)
+    {
+        if (bytes[i] == 0)
+            return bytes;
+    }
+
+    var lf = WithLf(bytes);
+    if (wanted == "lf")
+        return lf;
+    var crlf = new List<byte>(lf.Length + lf.Length / 16);
+    foreach (var b in lf)
+    {
+        if (b == 10)
+            crlf.Add(13);
+        crlf.Add(b);
+    }
+    return crlf.ToArray();
+}
+
+// the bytes without the CR of each CRLF
+byte[] WithLf(byte[] bytes) => bytes.Where((b, i) => b != 13 || i + 1 == bytes.Length || bytes[i + 1] != 10).ToArray();
+]]></Code>
+    </Task>
+  </UsingTask>
+
+  <!--
+    The project's list in ListsFolder (List, named after the project): reads what it had (Written), writes what the project copies now (Paths), and then
+    reads the other projects' lists (WrittenByOthers). In that order, so that of the projects that build at once, the last to read sees the new list of
+    every other: a skill that all of them dropped is deleted by that one, in the same build.
+    - The list is written in .tmp/ of the folder and moved into place, so that a project that reads it sees the old list or the new one, never a part, and
+      a build that is stopped leaves its file where git ignores it, which a later build deletes. The move overwrites in one step where .NET has it
+      (File.Move with overwrite); on .NET Framework (Visual Studio's MSBuild) File.Replace, whose backup (~RF….TMP) an interrupted replace leaves.
+    - Only the projects' lists are read: not a name that starts with ~ or ., or ends in .tmp, so that what such a replace leaves keeps no skill.
+    - A list that another project is writing, moving or reading is tried again, for up to ten seconds, as MSBuild's ReadLinesFromFile and
+      WriteLinesToFile fail at once (MSB3501). A list that is gone when it is read was removed: it has nothing.
+    - Each project also writes, in .sources/, where it copies each skill from (Files, with their Path and Skill), and its restore's file (AssetsFile):
+      a skill that another project copies from elsewhere is a package at another version, as the projects resolve a floating version each (Mismatches:
+      one for each other project, with Packages, each with its two versions where NuGet's layout and .nuspec show them, Skills, Behind, and Quiet where
+      this project has the newer version of each, as the other's own step warns), merged for the other projects with the same versions, with Projects.
+      Not when the other project was restored after it wrote its sources, as it copies again, nor before it is restored after a clean. A project whose
+      file is gone (ProjectFile, removed or moved) is in GoneProjects while its list is there, which keeps its skills, and its record goes with its list.
+    The layout of the lists is unchanged (a path on each line), as the older copies of the step read them; they do not read the folders in it.
+  -->
+  <UsingTask TaskName="AbstractionsUpdateAgentSkillsList" TaskFactory="RoslynCodeTaskFactory" AssemblyFile="$(MSBuildToolsPath)\Microsoft.Build.Tasks.Core.dll">
+    <ParameterGroup>
+      <ListsFolder ParameterType="System.String" Required="true" />
+      <List ParameterType="System.String" Required="true" />
+      <Paths ParameterType="Microsoft.Build.Framework.ITaskItem[]" />
+      <Files ParameterType="Microsoft.Build.Framework.ITaskItem[]" />
+      <AssetsFile ParameterType="System.String" />
+      <ProjectFile ParameterType="System.String" />
+      <Written ParameterType="Microsoft.Build.Framework.ITaskItem[]" Output="true" />
+      <WrittenByOthers ParameterType="Microsoft.Build.Framework.ITaskItem[]" Output="true" />
+      <Mismatches ParameterType="Microsoft.Build.Framework.ITaskItem[]" Output="true" />
+      <GoneProjects ParameterType="Microsoft.Build.Framework.ITaskItem[]" Output="true" />
+      <SaysGone ParameterType="System.Boolean" Output="true" />
+    </ParameterGroup>
+    <Task>
+      <Using Namespace="System" />
+      <Using Namespace="System.Collections.Generic" />
+      <Using Namespace="System.IO" />
+      <Using Namespace="System.Linq" />
+      <Using Namespace="System.Threading" />
+      <Code Type="Fragment" Language="cs"><![CDATA[
+var folder = ListsFolder.Replace('\\', Path.DirectorySeparatorChar);
+var path = Path.Combine(folder, List);
+var temporaries = Path.Combine(folder, ".tmp");
+var sourcesFolder = Path.Combine(folder, ".sources");
+Directory.CreateDirectory(temporaries);
+Directory.CreateDirectory(sourcesFolder);
+
+// what a stopped build or an interrupted replace left, once no project can still be moving it
+foreach (var stale in Directory.GetFiles(temporaries).Concat(Directory.GetFiles(folder).Where(file => !IsList(file))))
+{
+    try
+    {
+        if (File.GetLastWriteTimeUtc(stale) < DateTime.UtcNow.AddMinutes(-10))
+            File.Delete(stale);
+    }
+    catch (IOException) { }
+    catch (UnauthorizedAccessException) { }
+}
+// and a skill's folder that a stopped build claimed to delete (AbstractionsDeleteAgentSkillFiles)
+foreach (var stale in Directory.GetDirectories(temporaries))
+{
+    try
+    {
+        if (Directory.GetLastWriteTimeUtc(stale) < DateTime.UtcNow.AddMinutes(-10))
+            Directory.Delete(stale, true);
+    }
+    catch (IOException) { }
+    catch (UnauthorizedAccessException) { }
+}
+
+var written = ReadLines(path);
+Written = Items(written);
+
+var lines = (Paths ?? new Microsoft.Build.Framework.ITaskItem[0]).Select(item => item.ItemSpec).ToArray();
+if (!written.SequenceEqual(lines))
+    WriteInPlace(path, lines);
+
+WrittenByOthers = Items(Directory.GetFiles(folder)
+    .Where(other => IsList(other) && !string.Equals(Path.GetFileName(other), List, StringComparison.OrdinalIgnoreCase))
+    .SelectMany(ReadLines)
+    .ToArray());
+
+// where each skill comes from: the folder that holds it, the file's full path without its path in the skills folder
+var sources = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+foreach (var file in Files ?? new Microsoft.Build.Framework.ITaskItem[0])
+{
+    var full = file.GetMetadata("FullPath");
+    var relative = file.GetMetadata("Path").Replace('\\', Path.DirectorySeparatorChar);
+    if (full.EndsWith(relative, StringComparison.OrdinalIgnoreCase))
+        sources[file.GetMetadata("Skill")] = full.Substring(0, full.Length - relative.Length);
+}
+// written every build, so that it is newer than the restore it comes from
+var sourcesPath = Path.Combine(sourcesFolder, List);
+WriteInPlace(sourcesPath, new[] { AssetsFile ?? "", ".project\t" + (ProjectFile ?? "") }.Concat(sources.Select(source => source.Key + "\t" + source.Value)).ToArray());
+
+// for each other project that copies a skill from elsewhere (a package at another version): one warning, with each package and its two versions, and
+// the skills; only from the side that has an older version, or where the order is not known, as the other side's own step says it already
+var groups = new Dictionary<string, Microsoft.Build.Utilities.TaskItem>(StringComparer.OrdinalIgnoreCase);
+var gone = new List<Microsoft.Build.Framework.ITaskItem>();
+var present = new List<string> { List };
+// in the order of their names, so that a warning names the projects in the same order on every machine (Linux lists the files in another)
+foreach (var other in Directory.GetFiles(sourcesFolder).Where(file => IsList(file) && !string.Equals(Path.GetFileName(file), List, StringComparison.OrdinalIgnoreCase)).OrderBy(file => Path.GetFileName(file), StringComparer.OrdinalIgnoreCase))
+{
+    var otherLines = ReadLines(other);
+    if (otherLines.Length == 0)
+        continue;
+    var otherProject = Path.GetFileName(other);
+    // the restore's file on the first line, and the project's file on a line .project, which the older steps take for a skill they do not copy (a record
+    // of 1.0.0-preview.24 to 28 has no project's file; one of 1.0.0-preview.30 has it after the restore's, on the first line)
+    var head = otherLines[0].Split('\t');
+    var assets = head[0];
+    var projectFile = head.Length > 1 ? head[1] : "";
+    foreach (var line in otherLines.Skip(1))
+        if (line.StartsWith(".project\t", StringComparison.Ordinal))
+            projectFile = line.Substring(".project\t".Length);
+    try
+    {
+        // a project whose file is gone: removed or moved. Its record says nothing to compare; while its list is there, it keeps that project's skills,
+        // which is said, and once the list is gone, the record goes too. Not a project whose restore's file alone is gone, as after a clean, which
+        // the next restore writes again
+        if (projectFile.Length > 0 && !File.Exists(projectFile))
+        {
+            if (File.Exists(Path.Combine(folder, otherProject)))
+            {
+                var project = new Microsoft.Build.Utilities.TaskItem(otherProject);
+                project.SetMetadata("ProjectFile", projectFile);
+                gone.Add(project);
+            }
+            else
+                File.Delete(other);
+            continue;
+        }
+        present.Add(otherProject);
+        // not restored since a clean: nothing to compare until it is
+        if (assets.Length > 0 && !File.Exists(assets))
+            continue;
+        // restored since it wrote this: its next build copies again, from what the restore resolved
+        if (assets.Length > 0 && File.GetLastWriteTimeUtc(assets) > File.GetLastWriteTimeUtc(other))
+            continue;
+    }
+    catch (IOException) { continue; }
+    catch (UnauthorizedAccessException) { continue; }
+    foreach (var line in otherLines.Skip(1))
+    {
+        var parts = line.Split('\t');
+        string mine;
+        if (parts.Length != 2 || !sources.TryGetValue(parts[0], out mine) || string.Equals(mine, parts[1], StringComparison.OrdinalIgnoreCase))
+            continue;
+        Microsoft.Build.Utilities.TaskItem group;
+        if (!groups.TryGetValue(otherProject, out group))
+        {
+            group = new Microsoft.Build.Utilities.TaskItem(otherProject);
+            group.SetMetadata("Packages", "");
+            group.SetMetadata("Skills", "");
+            group.SetMetadata("Behind", "");
+            group.SetMetadata("Quiet", "true");
+            groups[otherProject] = group;
+        }
+        var package = PackageOf(mine);
+        var theirs = PackageOf(parts[1]);
+        Add(group, "Packages", package != null && theirs != null && string.Equals(package[0], theirs[0], StringComparison.OrdinalIgnoreCase)
+            ? package[0] + " " + package[1] + " here and " + theirs[1] + " there"
+            : mine + " here and " + parts[1] + " there");
+        Add(group, "Skills", parts[0]);
+        var order = Compare(mine, parts[1]);
+        // newer here only where every package that differs is newer here
+        if (order <= 0)
+            group.SetMetadata("Quiet", "false");
+        if (order < 0)
+            group.SetMetadata("Behind", "This project has the older version. ");
+    }
+}
+// the other projects with the same versions, in one: one warning for each set of versions, naming the projects, not one for each project
+var byVersions = new Dictionary<string, Microsoft.Build.Utilities.TaskItem>(StringComparer.OrdinalIgnoreCase);
+foreach (var group in groups.Values)
+{
+    var key = group.GetMetadata("Packages") + "|" + group.GetMetadata("Quiet");
+    Microsoft.Build.Utilities.TaskItem merged;
+    if (!byVersions.TryGetValue(key, out merged))
+    {
+        merged = new Microsoft.Build.Utilities.TaskItem(group.GetMetadata("Packages"));
+        group.CopyMetadataTo(merged);
+        merged.SetMetadata("Projects", "");
+        byVersions[key] = merged;
+    }
+    Add(merged, "Projects", group.ItemSpec);
+    foreach (var skill in group.GetMetadata("Skills").Split(new[] { ", " }, StringSplitOptions.RemoveEmptyEntries))
+        Add(merged, "Skills", skill);
+}
+Mismatches = byVersions.Values.Cast<Microsoft.Build.Framework.ITaskItem>().ToArray();
+GoneProjects = gone.ToArray();
+// a removed project is said by one of the projects that are there, the first by name, and in the detailed log by the others
+SaysGone = gone.Count > 0 && string.Equals(present.OrderBy(name => name, StringComparer.OrdinalIgnoreCase).First(), List, StringComparison.OrdinalIgnoreCase);
+
+// a value added to a list of them in the metadata, once
+void Add(Microsoft.Build.Utilities.TaskItem item, string name, string value)
+{
+    var values = item.GetMetadata(name).Split(new[] { ", " }, StringSplitOptions.RemoveEmptyEntries).ToList();
+    if (!values.Contains(value, StringComparer.OrdinalIgnoreCase))
+        values.Add(value);
+    item.SetMetadata(name, string.Join(", ", values));
+}
+
+// a package's folder in NuGet's layout, <id>/<version>/skills/, as its id and version; any other folder as it is
+string[] PackageOf(string root)
+{
+    var skillsFolder = root.TrimEnd('\\', '/');
+    var versionFolder = Path.GetDirectoryName(skillsFolder);
+    if (!string.Equals(Path.GetFileName(skillsFolder), "skills", StringComparison.OrdinalIgnoreCase) || versionFolder == null)
+        return null;
+    var version = Path.GetFileName(versionFolder);
+    var id = Path.GetFileName(Path.GetDirectoryName(versionFolder) ?? "");
+    if (version.Length == 0 || !char.IsDigit(version[0]) || id.Length == 0)
+        return null;
+    // the id as the package writes it (Abstractions.Conventions), from the .nuspec beside it, as NuGet's folders are in lower case
+    try
+    {
+        var nuspec = Path.Combine(versionFolder, id + ".nuspec");
+        if (File.Exists(nuspec))
+        {
+            var match = System.Text.RegularExpressions.Regex.Match(File.ReadAllText(nuspec), "<id>([^<]+)</id>");
+            if (match.Success && string.Equals(match.Groups[1].Value.Trim(), id, StringComparison.OrdinalIgnoreCase))
+                id = match.Groups[1].Value.Trim();
+        }
+    }
+    catch (IOException) { }
+    catch (UnauthorizedAccessException) { }
+    return new[] { id, version };
+}
+
+// the order of two versions of one package (a release after its prereleases, the labels part by part), or 0 when they are not one package's
+int Compare(string mine, string theirs)
+{
+    var a = PackageOf(mine);
+    var b = PackageOf(theirs);
+    if (a == null || b == null || !string.Equals(a[0], b[0], StringComparison.OrdinalIgnoreCase))
+        return 0;
+    var left = a[1].Split(new[] { '-' }, 2);
+    var right = b[1].Split(new[] { '-' }, 2);
+    Version leftVersion, rightVersion;
+    if (!Version.TryParse(left[0], out leftVersion) || !Version.TryParse(right[0], out rightVersion))
+        return 0;
+    if (leftVersion != rightVersion)
+        return leftVersion.CompareTo(rightVersion);
+    if (left.Length != right.Length)
+        return left.Length < right.Length ? 1 : -1;
+    if (left.Length == 1)
+        return 0;
+    var leftLabel = left[1].Split('.');
+    var rightLabel = right[1].Split('.');
+    for (var i = 0; i < Math.Min(leftLabel.Length, rightLabel.Length); i++)
+    {
+        int leftNumber, rightNumber;
+        var order = int.TryParse(leftLabel[i], out leftNumber) && int.TryParse(rightLabel[i], out rightNumber)
+            ? leftNumber.CompareTo(rightNumber)
+            : string.CompareOrdinal(leftLabel[i], rightLabel[i]);
+        if (order != 0)
+            return order;
+    }
+    return leftLabel.Length.CompareTo(rightLabel.Length);
+}
+
+// a list of the projects, not what a stopped build or a replace left
+bool IsList(string file)
+{
+    var name = Path.GetFileName(file);
+    return !name.StartsWith("~") && !name.StartsWith(".") && !name.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase);
+}
+
+// written in .tmp/ and moved into place, in one step, tried again while another project reads it
+void WriteInPlace(string destination, string[] content)
+{
+    var temporary = Path.Combine(temporaries, List + "." + Guid.NewGuid().ToString("N") + ".tmp");
+    // File.Move with overwrite, from .NET Core 3.0 on; .NET Framework has none, and File.Replace instead
+    var moveMethod = typeof(File).GetMethod("Move", new[] { typeof(string), typeof(string), typeof(bool) });
+    var move = moveMethod == null ? null : (Action<string, string, bool>)Delegate.CreateDelegate(typeof(Action<string, string, bool>), moveMethod);
+    try
+    {
+        File.WriteAllLines(temporary, content);
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                if (move != null)
+                    move(temporary, destination, true);
+                else if (File.Exists(destination))
+                    File.Replace(temporary, destination, null);
+                else
+                    File.Move(temporary, destination);
+                break;
+            }
+            catch (IOException) when (attempt < 100)
+            {
+                Thread.Sleep(100);
+            }
+            catch (UnauthorizedAccessException) when (attempt < 100)
+            {
+                Thread.Sleep(100);
+            }
+        }
+    }
+    finally
+    {
+        if (File.Exists(temporary))
+            File.Delete(temporary);
+    }
+}
+
+// a list's lines, tried again while another project writes, moves or reads it; a list that is not there, or goes while it is read, has none
+string[] ReadLines(string file)
+{
+    for (var attempt = 1; ; attempt++)
+    {
+        try
+        {
+            return File.Exists(file) ? File.ReadAllLines(file) : new string[0];
+        }
+        catch (FileNotFoundException)
+        {
+            return new string[0];
+        }
+        catch (IOException) when (attempt < 100)
+        {
+            Thread.Sleep(100);
+        }
+        catch (UnauthorizedAccessException) when (attempt < 100)
+        {
+            Thread.Sleep(100);
+        }
+    }
+}
+
+Microsoft.Build.Framework.ITaskItem[] Items(string[] paths)
+    => paths.Where(line => line.Trim().Length > 0).Select(line => (Microsoft.Build.Framework.ITaskItem)new Microsoft.Build.Utilities.TaskItem(line)).ToArray();
+]]></Code>
+    </Task>
+  </UsingTask>
+
+  <!--
+    Deletes Files (paths in the skills folder, Folder) and the folder of each of Skills that has no files left. The projects that dropped the same skill
+    delete it at the same moment, in a parallel build: a file or folder that another project has deleted, or is deleting, is not an error (MSBuild's Delete
+    and RemoveDir fail on it, MSB3061 and MSB3231), and a file that another project holds is tried again, for up to ten seconds. Removed: the skills that
+    this project removed (their folder, which one project can claim), so that one project says it, not each; Kept: the skills whose files this project
+    deleted, and whose folder is still there.
+  -->
+  <UsingTask TaskName="AbstractionsDeleteAgentSkillFiles" TaskFactory="RoslynCodeTaskFactory" AssemblyFile="$(MSBuildToolsPath)\Microsoft.Build.Tasks.Core.dll">
+    <ParameterGroup>
+      <Folder ParameterType="System.String" Required="true" />
+      <Files ParameterType="Microsoft.Build.Framework.ITaskItem[]" />
+      <Skills ParameterType="Microsoft.Build.Framework.ITaskItem[]" />
+      <Removed ParameterType="Microsoft.Build.Framework.ITaskItem[]" Output="true" />
+      <Kept ParameterType="Microsoft.Build.Framework.ITaskItem[]" Output="true" />
+    </ParameterGroup>
+    <Task>
+      <Using Namespace="System" />
+      <Using Namespace="System.IO" />
+      <Using Namespace="System.Linq" />
+      <Using Namespace="System.Threading" />
+      <Code Type="Fragment" Language="cs"><![CDATA[
+var folder = Folder.Replace('\\', Path.DirectorySeparatorChar);
+// the skills of which this project deleted a file: the first folder of the file's path
+var deletedFrom = new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase);
+foreach (var file in Files ?? new Microsoft.Build.Framework.ITaskItem[0])
+{
+    var relative = file.ItemSpec.Replace('\\', Path.DirectorySeparatorChar);
+    var path = Path.Combine(folder, relative);
+    Tolerant(() =>
+    {
+        if (File.Exists(path))
+        {
+            File.Delete(path);
+            deletedFrom.Add(relative.Split(Path.DirectorySeparatorChar)[0]);
+        }
+    });
+    // the folders it leaves empty (a skill's references/), up to the skill's own, which goes below when the skill is gone; never one with a file in it
+    var root = Path.GetFullPath(folder).TrimEnd(Path.DirectorySeparatorChar);
+    for (var parent = Path.GetDirectoryName(Path.GetFullPath(path)); parent != null && parent.Length > root.Length && Path.GetDirectoryName(parent).Length > root.Length; parent = Path.GetDirectoryName(parent))
+    {
+        var empty = false;
+        Tolerant(() => empty = Directory.Exists(parent) && !Directory.EnumerateFileSystemEntries(parent).Any());
+        if (!empty)
+            break;
+        var emptied = parent;
+        Tolerant(() => { if (Directory.Exists(emptied)) Directory.Delete(emptied); });
+    }
+}
+
+var removed = new System.Collections.Generic.List<Microsoft.Build.Framework.ITaskItem>();
+var kept = new System.Collections.Generic.List<Microsoft.Build.Framework.ITaskItem>();
+foreach (var skill in Skills ?? new Microsoft.Build.Framework.ITaskItem[0])
+{
+    // a file that another project is deleting is still there for a moment (Windows): waited for, up to two seconds, and a file put there by hand stays
+    var path = Path.Combine(folder, skill.ItemSpec);
+    var folderRemoved = false;
+    for (var attempt = 1; attempt <= 20; attempt++)
+    {
+        var empty = false;
+        Tolerant(() => empty = !Directory.Exists(path) || Directory.GetFiles(path, "*", SearchOption.AllDirectories).Length == 0);
+        if (empty)
+        {
+            // claimed by a move into the lists' .tmp/, which only one of the projects that dropped the skill at once can do (two deletes of one folder
+            // may both return without an error on Windows, and both projects would say they removed it), then deleted there
+            var claimed = Path.Combine(folder, ".abstractions-agent-skills", ".tmp", skill.ItemSpec + "." + Guid.NewGuid().ToString("N"));
+            Tolerant(() =>
+            {
+                if (Directory.Exists(path))
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(claimed));
+                    Directory.Move(path, claimed);
+                    folderRemoved = true;
+                }
+            });
+            if (folderRemoved)
+                Tolerant(() => Directory.Delete(claimed, true));
+            break;
+        }
+        Thread.Sleep(100);
+    }
+    if (folderRemoved)
+        removed.Add(new Microsoft.Build.Utilities.TaskItem(skill.ItemSpec));
+    // its files deleted here and its folder still there: a file that this project did not write keeps it (put there by hand), which is said, as the skill
+    // was committed (ByHand); or the files left are the skill's that this project deleted too, which another project is still deleting (under load), said in
+    // the detailed log, as the project that removes the folder says it
+    else if (Directory.Exists(path) && deletedFrom.Contains(skill.ItemSpec))
+    {
+        var ours = new System.Collections.Generic.HashSet<string>(
+            (Files ?? new Microsoft.Build.Framework.ITaskItem[0]).Select(file => Path.GetFullPath(Path.Combine(folder, file.ItemSpec.Replace('\\', Path.DirectorySeparatorChar)))),
+            StringComparer.OrdinalIgnoreCase);
+        string[] left = new string[0];
+        Tolerant(() => left = Directory.Exists(path) ? Directory.GetFiles(path, "*", SearchOption.AllDirectories) : new string[0]);
+        var item = new Microsoft.Build.Utilities.TaskItem(skill.ItemSpec);
+        item.SetMetadata("ByHand", left.Any(file => !ours.Contains(Path.GetFullPath(file))) ? "true" : "false");
+        kept.Add(item);
+    }
+}
+Removed = removed.ToArray();
+Kept = kept.ToArray();
+
+// gone already, or going, is done; held by another project, tried again
+void Tolerant(Action action)
+{
+    for (var attempt = 1; ; attempt++)
+    {
+        try
+        {
+            action();
+            return;
+        }
+        catch (FileNotFoundException)
+        {
+            return;
+        }
+        catch (DirectoryNotFoundException)
+        {
+            return;
+        }
+        catch (IOException) when (attempt < 100)
+        {
+            Thread.Sleep(100);
+        }
+        catch (UnauthorizedAccessException) when (attempt < 100)
+        {
+            Thread.Sleep(100);
+        }
+    }
+}
+]]></Code>
+    </Task>
+  </UsingTask>
+
+  <!--
+    The Abstractions names are given to the Herreruud ones here too, and not only in the target, for a copy of this file from before them: when that copy
+    is imported last, its target, which only reads the Herreruud names, is the one that runs.
+  -->
+  <PropertyGroup>
+    <HerreruudAgentSkills Condition="'$(AbstractionsAgentSkills)' != ''">$(AbstractionsAgentSkills)</HerreruudAgentSkills>
+    <HerreruudAgentSkillsRoot Condition="'$(AbstractionsAgentSkillsRoot)' != ''">$(AbstractionsAgentSkillsRoot)</HerreruudAgentSkillsRoot>
+  </PropertyGroup>
+
+  <!-- a build server or a container build, where nothing is copied unless asked for; the settings are cleared there too, so that the older copies do nothing -->
+  <PropertyGroup>
+    <_AbstractionsAgentSkillsSkipped Condition="('$(TF_BUILD)' != '' Or '$(CI)' != '' Or '$(DOTNET_RUNNING_IN_CONTAINER)' == 'true') And '$(AbstractionsAgentSkillsOnBuildServer)' != 'true'">true</_AbstractionsAgentSkillsSkipped>
+  </PropertyGroup>
+
+  <!-- the first of a project's target frameworks, whose build copies the skills (a condition can not hold the ; that splits them) -->
+  <PropertyGroup Condition="'$(TargetFrameworks)' != ''">
+    <_AbstractionsFirstTargetFramework>$(TargetFrameworks.Split(';')[0].Trim())</_AbstractionsFirstTargetFramework>
+  </PropertyGroup>
+
+  <!--
+    First in the build of every target framework (BuildDependsOn), before BeforeBuild, on which the older copies hang their target: the skills are copied
+    (in the first target framework only), then the settings are cleared, so that the older target's condition, evaluated after this, is false, and it is
+    skipped in every target framework. AbstractionsAgentSkillsRequested keeps what was asked for, for others to read.
+  -->
+  <PropertyGroup>
+    <BuildDependsOn>_AbstractionsAgentSkills;$(BuildDependsOn)</BuildDependsOn>
+  </PropertyGroup>
+
+  <Target Name="_AbstractionsAgentSkills" DependsOnTargets="AbstractionsCopyAgentSkills" Condition="'$(AbstractionsAgentSkills)' != '' Or '$(HerreruudAgentSkills)' != ''">
+    <!-- said where nothing is copied, as a dev container is a container build too, where a developer may wonder why the skills do not come -->
+    <PropertyGroup Condition="'$(_AbstractionsAgentSkillsSkipped)' == 'true'">
+      <_AbstractionsAgentSkillsSkippedFor Condition="'$(DOTNET_RUNNING_IN_CONTAINER)' == 'true'">a container (DOTNET_RUNNING_IN_CONTAINER)</_AbstractionsAgentSkillsSkippedFor>
+      <_AbstractionsAgentSkillsSkippedFor Condition="'$(CI)' != ''">a build server (CI)</_AbstractionsAgentSkillsSkippedFor>
+      <_AbstractionsAgentSkillsSkippedFor Condition="'$(TF_BUILD)' != ''">a build server (TF_BUILD)</_AbstractionsAgentSkillsSkippedFor>
+    </PropertyGroup>
+    <!--
+      (File.GetLastWriteTime and DateTime.Now, not their Utc forms, which the MSBuild of the .NET 8 and 10 SDKs does not allow in a property function:
+      1.0.0-preview.35 failed the second build in a container there. And their ticks compared, whole numbers, not the minutes between them: MSBuild writes
+      a number as text before it compares it, the minutes of a mark written a moment before with an exponent ("6.1E-05", as in a parallel build), and the
+      MSBuild of SDK 8 with the culture's decimal separator ("0,038"), neither of which its conditions take for a number: preview.36 failed there.
+      PackageTests checks that every comparison of the step is of whole numbers.)
+      In a container that is not a build server (a dev container), where a developer builds with the default verbosity, said at high importance, and once:
+      by the first project that says it, as the others find the mark it leaves in the temporary folder, for the repository, for five minutes. On a build
+      server, at normal importance, by each project.
+    -->
+    <PropertyGroup Condition="'$(_AbstractionsAgentSkillsSkipped)' == 'true' And ('$(TargetFrameworks)' == '' Or '$(TargetFramework)' == '$(_AbstractionsFirstTargetFramework)')">
+      <_AbstractionsAgentSkillsSaySkipped>normal</_AbstractionsAgentSkillsSaySkipped>
+      <_AbstractionsAgentSkillsSaidMark>$([System.IO.Path]::Combine($([System.IO.Path]::GetTempPath()), 'abstractions-agent-skills', '$([MSBuild]::StableStringHash('$([MSBuild]::NormalizeDirectory('$(MSBuildProjectDirectory)', '$([MSBuild]::ValueOrDefault('$(AbstractionsAgentSkillsRoot)', '$(HerreruudAgentSkillsRoot)'))').ToLowerInvariant())')).said'))</_AbstractionsAgentSkillsSaidMark>
+      <_AbstractionsAgentSkillsSaySkipped Condition="'$(DOTNET_RUNNING_IN_CONTAINER)' == 'true' And '$(TF_BUILD)' == '' And '$(CI)' == ''">high</_AbstractionsAgentSkillsSaySkipped>
+      <_AbstractionsAgentSkillsSaySkipped Condition="'$(_AbstractionsAgentSkillsSaySkipped)' == 'high' And Exists('$(_AbstractionsAgentSkillsSaidMark)') And $([System.IO.File]::GetLastWriteTime('$(_AbstractionsAgentSkillsSaidMark)').Ticks) &gt; $([System.DateTime]::Now.AddMinutes(-5).Ticks)">low</_AbstractionsAgentSkillsSaySkipped>
+    </PropertyGroup>
+    <Message Importance="$(_AbstractionsAgentSkillsSaySkipped)" Condition="'$(_AbstractionsAgentSkillsSaySkipped)' != ''"
+             Text="$(MSBuildProjectName): the agent skills are not copied in $(_AbstractionsAgentSkillsSkippedFor); AbstractionsAgentSkillsOnBuildServer=true copies them there too." />
+    <MakeDir Directories="$([System.IO.Path]::GetDirectoryName('$(_AbstractionsAgentSkillsSaidMark)'))" Condition="'$(_AbstractionsAgentSkillsSaySkipped)' == 'high'" ContinueOnError="true" />
+    <Touch Files="$(_AbstractionsAgentSkillsSaidMark)" AlwaysCreate="true" Condition="'$(_AbstractionsAgentSkillsSaySkipped)' == 'high'" ContinueOnError="true" />
+    <PropertyGroup>
+      <AbstractionsAgentSkillsRequested>$([MSBuild]::ValueOrDefault('$(AbstractionsAgentSkills)', '$(HerreruudAgentSkills)'))</AbstractionsAgentSkillsRequested>
+      <AbstractionsAgentSkills></AbstractionsAgentSkills>
+      <HerreruudAgentSkills></HerreruudAgentSkills>
+    </PropertyGroup>
+  </Target>
+
+  <!-- Once for a project, not for each of its target frameworks: in the first of them, or in a project of one. Its condition holds for the targets it depends on. -->
+  <Target Name="AbstractionsCopyAgentSkills" DependsOnTargets="_AbstractionsListAgentSkills;_AbstractionsCopyAgentSkillsInto"
+          Condition="('$(AbstractionsAgentSkills)' != '' Or '$(HerreruudAgentSkills)' != '') And ('$(TargetFrameworks)' == '' Or '$(TargetFramework)' == '$(_AbstractionsFirstTargetFramework)') And '$(_AbstractionsAgentSkillsSkipped)' != 'true'">
+    <Warning Condition="'@(_AbstractionsSkillsFolder)' == ''"
+             Text="$(_AbstractionsSkillsSettingName) is '$(_AbstractionsSkillsSetting)'. Use claude, agents, claude;agents or all." />
+  </Target>
+
+  <!--
+    The place for another package's targets that decide what is copied, before the step lists the skills: a target with BeforeTargets (or AfterTargets) of
+    this one may set AbstractionsAgentSkillsExclude, which the listing reads, as the toolchain does with the kind of repository. Public, and kept through
+    1.x; the targets that start with an underscore are not.
+  -->
+  <Target Name="AbstractionsBeforeListAgentSkills" />
+
+  <!-- the settings, the folders to copy into, and the skills, each file with its path in the skills folder (Path, with \) and its skill (Skill), without those excluded -->
+  <Target Name="_AbstractionsListAgentSkills" DependsOnTargets="AbstractionsBeforeListAgentSkills">
+    <PropertyGroup>
+      <_AbstractionsSkillsSetting>$([MSBuild]::ValueOrDefault('$(AbstractionsAgentSkills)', '$(HerreruudAgentSkills)'))</_AbstractionsSkillsSetting>
+      <_AbstractionsSkillsSettingName>AbstractionsAgentSkills</_AbstractionsSkillsSettingName>
+      <_AbstractionsSkillsSettingName Condition="'$(AbstractionsAgentSkills)' == ''">HerreruudAgentSkills</_AbstractionsSkillsSettingName>
+      <_AbstractionsSkillsRoot>$([MSBuild]::ValueOrDefault('$(AbstractionsAgentSkillsRoot)', '$(HerreruudAgentSkillsRoot)'))</_AbstractionsSkillsRoot>
+      <_AbstractionsSkillsInto>$([MSBuild]::EnsureTrailingSlash('$([MSBuild]::ValueOrDefault('$(_AbstractionsSkillsRoot)', '$(MSBuildProjectDirectory)'))'))</_AbstractionsSkillsInto>
+      <!-- the names separated by commas, as MSBuild escapes the ; of a function's result (%3b), which a search for ;name; would not find -->
+      <_AbstractionsSkillTargets>,$([System.String]::Copy('$(_AbstractionsSkillsSetting)').ToLowerInvariant().Replace(' ', '').Replace(';', ',')),</_AbstractionsSkillTargets>
+      <_AbstractionsSkillsExclude>,$([System.String]::Copy('$(AbstractionsAgentSkillsExclude)').ToLowerInvariant().Replace(' ', '').Replace(';', ',')),</_AbstractionsSkillsExclude>
+    </PropertyGroup>
+    <ItemGroup>
+      <_AbstractionsSkillFile Include="@(HerreruudAgentSkillFile);@(AbstractionsAgentSkillFile)">
+        <Path>$([System.String]::Copy('%(RecursiveDir)%(Filename)%(Extension)').Replace('/', '\'))</Path>
+        <Skill>$([System.String]::Copy('%(RecursiveDir)').Replace('/', '\').Split('\')[0].ToLowerInvariant())</Skill>
+      </_AbstractionsSkillFile>
+      <_AbstractionsSkillFile Remove="@(_AbstractionsSkillFile)" Condition="$(_AbstractionsSkillsExclude.Contains(',%(_AbstractionsSkillFile.Skill),'))" />
+      <_AbstractionsSkillPath Include="@(_AbstractionsSkillFile->'%(Path)')" />
+      <_AbstractionsSkillName Include="@(_AbstractionsSkillFile->'%(Skill)')" />
+      <_AbstractionsSkillsFolder Include="claude" Condition="$(_AbstractionsSkillTargets.Contains(',claude,')) Or $(_AbstractionsSkillTargets.Contains(',all,'))" />
+      <_AbstractionsSkillsFolder Include="agents" Condition="$(_AbstractionsSkillTargets.Contains(',agents,')) Or $(_AbstractionsSkillTargets.Contains(',all,'))" />
+    </ItemGroup>
+  </Target>
+
+  <!--
+    For each skills folder (.claude/skills, .agents/skills): copies the files that changed, writes this project's list, and deletes the files that its list
+    had and its skills no longer have, unless another project's list has them (and the folder of a skill that is gone). Every project that copies
+    into the folder has a list of its own, .abstractions-agent-skills/<project>, as the projects of a repository use different packages: a project deletes
+    only what it wrote and no other project wrote, so that what is left does not depend on the order in which they build, and no two projects write the same
+    list at once.
+  -->
+  <Target Name="_AbstractionsCopyAgentSkillsInto" Outputs="%(_AbstractionsSkillsFolder.Identity)">
+    <PropertyGroup>
+      <_AbstractionsSkillsFolderPath>$(_AbstractionsSkillsInto).%(_AbstractionsSkillsFolder.Identity)\skills\</_AbstractionsSkillsFolderPath>
+      <_AbstractionsSkillsLists>$(_AbstractionsSkillsFolderPath).abstractions-agent-skills</_AbstractionsSkillsLists>
+    </PropertyGroup>
+
+    <AbstractionsCopyAgentSkillFiles Files="@(_AbstractionsSkillFile)" DestinationFolder="$(_AbstractionsSkillsFolderPath)" />
+
+    <ItemGroup>
+      <_AbstractionsSkillWritten Remove="@(_AbstractionsSkillWritten)" />
+      <_AbstractionsSkillWrittenByOthers Remove="@(_AbstractionsSkillWrittenByOthers)" />
+    </ItemGroup>
+    <ItemGroup>
+      <_AbstractionsSkillMismatch Remove="@(_AbstractionsSkillMismatch)" />
+      <_AbstractionsSkillGoneProject Remove="@(_AbstractionsSkillGoneProject)" />
+      <_AbstractionsSkillRemoved Remove="@(_AbstractionsSkillRemoved)" />
+      <_AbstractionsSkillKept Remove="@(_AbstractionsSkillKept)" />
+    </ItemGroup>
+    <AbstractionsUpdateAgentSkillsList ListsFolder="$(_AbstractionsSkillsLists)" List="$(MSBuildProjectName)" Paths="@(_AbstractionsSkillPath)"
+                                       Files="@(_AbstractionsSkillFile)" AssetsFile="$(ProjectAssetsFile)" ProjectFile="$(MSBuildProjectFullPath)">
+      <Output TaskParameter="Written" ItemName="_AbstractionsSkillWritten" />
+      <Output TaskParameter="WrittenByOthers" ItemName="_AbstractionsSkillWrittenByOthers" />
+      <Output TaskParameter="Mismatches" ItemName="_AbstractionsSkillMismatch" />
+      <Output TaskParameter="GoneProjects" ItemName="_AbstractionsSkillGoneProject" />
+      <Output TaskParameter="SaysGone" PropertyName="_AbstractionsSkillSaysGone" />
+    </AbstractionsUpdateAgentSkillsList>
+    <!-- the projects resolved different versions of a package with skills, and the copies change with whichever builds last -->
+    <!-- the folder in a property: the warning batches over the mismatches, where the folder's metadata would be empty -->
+    <PropertyGroup>
+      <_AbstractionsSkillsFolderName>%(_AbstractionsSkillsFolder.Identity)</_AbstractionsSkillsFolderName>
+    </PropertyGroup>
+    <Warning Condition="'@(_AbstractionsSkillMismatch)' != '' And '%(_AbstractionsSkillMismatch.Quiet)' != 'true'" Code="ABSSKILL001"
+             Text="$(MSBuildProjectName) and %(_AbstractionsSkillMismatch.Projects) copy the agent skills %(_AbstractionsSkillMismatch.Skills) from different versions (%(_AbstractionsSkillMismatch.Packages)), so the copies in .$(_AbstractionsSkillsFolderName)/skills change with whichever builds last. %(_AbstractionsSkillMismatch.Behind)Restore every project at once (dotnet restore &lt;solution&gt; --force-evaluate, or the solution in Visual Studio where dotnet can not load a project), or reference the same version in both, then build; NoWarn ABSSKILL001 where the versions differ on purpose." />
+    <!-- this project has the newer version of each: the other project's own step warns, and this one says it in the detailed log -->
+    <Message Importance="normal" Condition="'@(_AbstractionsSkillMismatch)' != '' And '%(_AbstractionsSkillMismatch.Quiet)' == 'true'"
+             Text="$(MSBuildProjectName): %(_AbstractionsSkillMismatch.Projects) copy the agent skills %(_AbstractionsSkillMismatch.Skills) from older versions (%(_AbstractionsSkillMismatch.Packages)); their builds warn of it (ABSSKILL001)." />
+    <!-- a project whose file is gone (removed or moved), whose list keeps its skills: from one project, the first by name, and from the others in the detailed log -->
+    <Message Importance="high" Condition="'@(_AbstractionsSkillGoneProject)' != '' And '$(_AbstractionsSkillSaysGone)' == 'true'"
+             Text="$(MSBuildProjectName): the project %(_AbstractionsSkillGoneProject.Identity) is gone (%(_AbstractionsSkillGoneProject.ProjectFile)), and its list, .$(_AbstractionsSkillsFolderName)/skills/.abstractions-agent-skills/%(_AbstractionsSkillGoneProject.Identity), keeps its skills: delete the list, or build the project where it moved." />
+    <Message Importance="normal" Condition="'@(_AbstractionsSkillGoneProject)' != '' And '$(_AbstractionsSkillSaysGone)' != 'true'"
+             Text="$(MSBuildProjectName): the project %(_AbstractionsSkillGoneProject.Identity) is gone (%(_AbstractionsSkillGoneProject.ProjectFile)), and its list, .$(_AbstractionsSkillsFolderName)/skills/.abstractions-agent-skills/%(_AbstractionsSkillGoneProject.Identity), keeps its skills: delete the list, or build the project where it moved." />
+    <ItemGroup>
+      <_AbstractionsSkillStale Remove="@(_AbstractionsSkillStale)" />
+      <_AbstractionsSkillGone Remove="@(_AbstractionsSkillGone)" />
+      <_AbstractionsSkillStale Include="@(_AbstractionsSkillWritten)" Exclude="@(_AbstractionsSkillPath);@(_AbstractionsSkillWrittenByOthers)" />
+      <_AbstractionsSkillStaleName Remove="@(_AbstractionsSkillStaleName)" />
+      <!-- the skill's folder, by the separator of the machine, which the lists have: MSBuild on Linux and macOS makes a \ in a property function a / -->
+      <_AbstractionsSkillStaleName Include="$([System.String]::Copy('%(_AbstractionsSkillStale.Identity)').Split($([System.IO.Path]::DirectorySeparatorChar))[0].ToLowerInvariant())" Condition="'%(_AbstractionsSkillStale.Identity)' != ''" />
+      <_AbstractionsSkillGone Include="@(_AbstractionsSkillStaleName)" Exclude="@(_AbstractionsSkillName)" />
+    </ItemGroup>
+    <!-- the files, and the folder of a skill that is gone once it has no files left: never a file that was put in it by hand -->
+    <AbstractionsDeleteAgentSkillFiles Folder="$(_AbstractionsSkillsFolderPath)" Files="@(_AbstractionsSkillStale)" Skills="@(_AbstractionsSkillGone->Distinct())">
+      <Output TaskParameter="Removed" ItemName="_AbstractionsSkillRemoved" />
+      <Output TaskParameter="Kept" ItemName="_AbstractionsSkillKept" />
+    </AbstractionsDeleteAgentSkillFiles>
+    <!--
+      a skill that goes is said, as it was committed: no package of the project has it any more, or the repository leaves it out. By the project that
+      removed it; the others that dropped it in the same build say it in the detailed log only
+    -->
+    <Message Importance="high" Condition="'@(_AbstractionsSkillRemoved)' != ''"
+             Text="$(MSBuildProjectName): removed the agent skills @(_AbstractionsSkillRemoved->Distinct()->'%(Identity)', ', ') from .%(_AbstractionsSkillsFolder.Identity)/skills, as no package of the project has them, or AbstractionsAgentSkillsExclude leaves them out." />
+    <!-- a skill whose folder keeps a file put there by hand: its own files go, which is said, as it was committed (Charts, preview.35: only in the detailed log) -->
+    <Message Importance="high" Condition="'@(_AbstractionsSkillKept->WithMetadataValue('ByHand', 'true'))' != ''"
+             Text="$(MSBuildProjectName): removed the files of the agent skills @(_AbstractionsSkillKept->WithMetadataValue('ByHand', 'true')->Distinct()->'%(Identity)', ', ') from .%(_AbstractionsSkillsFolder.Identity)/skills, as no package of the project has them, or AbstractionsAgentSkillsExclude leaves them out; their folders keep files put there by hand." />
+    <Message Importance="normal" Condition="'@(_AbstractionsSkillKept->WithMetadataValue('ByHand', 'false'))' != ''"
+             Text="$(MSBuildProjectName): deleted the files of the agent skills @(_AbstractionsSkillKept->WithMetadataValue('ByHand', 'false')->Distinct()->'%(Identity)', ', ') in .%(_AbstractionsSkillsFolder.Identity)/skills, which another project is still removing." />
+    <Message Importance="normal" Condition="'@(_AbstractionsSkillGone)' != '' And '@(_AbstractionsSkillRemoved)' == '' And '@(_AbstractionsSkillKept)' == ''"
+             Text="$(MSBuildProjectName): dropped the agent skills @(_AbstractionsSkillGone->Distinct()->'%(Identity)', ', '), which another project removed from .%(_AbstractionsSkillsFolder.Identity)/skills." />
+  </Target>
+</Project>
