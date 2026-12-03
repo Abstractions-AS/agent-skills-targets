@@ -93,7 +93,9 @@ if (paths.Count > 0)
     try
     {
         Directory.CreateDirectory(folder);
-        var start = new ProcessStartInfo("git", "check-attr -z --stdin eol text")
+        // safe.directory: git refuses a repository that another user owns (a dev container's workspace, mounted from the machine), but check-attr only
+        // reads; git before 2.39 ignores it given with -c, and refuses as before
+        var start = new ProcessStartInfo("git", "-c safe.directory=* check-attr -z --stdin eol text")
         {
             WorkingDirectory = folder,
             UseShellExecute = false,
@@ -107,12 +109,19 @@ if (paths.Count > 0)
         {
             var output = git.StandardOutput.ReadToEndAsync();
             var errors = git.StandardError.ReadToEndAsync();
-            foreach (var path in paths)
+            // git that refuses the repository exits before it reads the paths, and writing them fails (a broken pipe): its errors say why, below
+            try
             {
-                git.StandardInput.Write(path);
-                git.StandardInput.Write('\0');
+                foreach (var path in paths)
+                {
+                    git.StandardInput.Write(path);
+                    git.StandardInput.Write('\0');
+                }
+                git.StandardInput.Close();
             }
-            git.StandardInput.Close();
+            catch (IOException)
+            {
+            }
             if (git.WaitForExit(10000) && git.ExitCode == 0)
             {
                 // path NUL attribute NUL value NUL, for each path and attribute
@@ -122,13 +131,33 @@ if (paths.Count > 0)
             }
             else
             {
-                Log.LogMessage(MessageImportance.Low, "Git did not give the line endings of the agent skills' files in " + folder + ", which are written as their packages have them: " + (git.HasExited ? errors.Result.Trim() : "it took more than ten seconds"));
+                var exited = git.HasExited;
+                // a git that does not answer is stopped, not left running after the build; it may have exited just now
+                if (!exited)
+                {
+                    try
+                    {
+                        git.Kill();
+                    }
+                    catch (InvalidOperationException)
+                    {
+                    }
+                    catch (System.ComponentModel.Win32Exception)
+                    {
+                    }
+                }
+                Log.LogMessage(MessageImportance.Low, "Git did not give the line endings of the agent skills' files in " + folder + ", which are written as their packages have them: " + (exited ? errors.Result.Trim() : "it took more than ten seconds"));
             }
         }
     }
-    catch (Exception exception) when (exception is System.ComponentModel.Win32Exception || exception is InvalidOperationException || exception is IOException)
+    // no git to start: without it
+    catch (System.ComponentModel.Win32Exception exception)
     {
         Log.LogMessage(MessageImportance.Low, "Without git, the agent skills' files are written as their packages have them: " + exception.Message);
+    }
+    catch (Exception exception) when (exception is InvalidOperationException || exception is IOException)
+    {
+        Log.LogMessage(MessageImportance.Low, "Git did not give the line endings of the agent skills' files in " + folder + ", which are written as their packages have them: " + exception.Message);
     }
 }
 

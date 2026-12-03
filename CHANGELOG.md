@@ -2,6 +2,17 @@
 
 What changes for the people who use the package: what you can do now, what behaves differently, and what to change.
 
+## 1.0.1 (unreleased)
+
+### Fixed
+
+- **A fresh copy in a dev container gets the line endings that git wants again**, where the workspace is owned by another user, as when it is mounted
+  from the machine: git refused the repository ("detected dubious ownership"), and the files were written as their packages have them. The step asks
+  git with `-c safe.directory=*`, as it only reads the attributes; git before 2.39 still refuses, and the files are written as before.
+- **The message says why git gave no line endings**, git's own error, where it said "Without git" for a git that refused the repository; "Without git"
+  is for no git at all. It is a message of low importance, as before.
+- **A git that does not answer within ten seconds is stopped**, not left running after the build.
+
 ## 1.0.0 (2026-12-03)
 
 The build step that copies the agent skills of a project's packages into its repository, in a repository of its own. Until 1.0.0-preview.33 it was
