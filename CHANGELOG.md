@@ -2,7 +2,15 @@
 
 What changes for the people who use the package: what you can do now, what behaves differently, and what to change.
 
-## 1.0.1 (unreleased)
+## 1.0.2 (unreleased)
+
+### Fixed
+
+- **No ABSSKILL001 for the same version of a package from another NuGet cache**: two projects that copied a skill from the same package and version,
+  restored into different caches (a script or a container with a cache of its own, `NUGET_PACKAGES`, `RestorePackagesPath`), were taken for different
+  versions ("1.0.0-rc.4 here and 1.0.0-rc.4 there"), and restoring at once did not help. A package's folders are now compared by its id and version.
+
+## 1.0.1 (2026-12-03)
 
 ### Fixed
 

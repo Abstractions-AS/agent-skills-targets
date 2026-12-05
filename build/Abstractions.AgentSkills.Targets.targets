@@ -251,6 +251,8 @@ byte[] WithLf(byte[] bytes) => bytes.Where((b, i) => b != 13 || i + 1 == bytes.L
       this project has the newer version of each, as the other's own step warns), merged for the other projects with the same versions, with Projects.
       Not when the other project was restored after it wrote its sources, as it copies again, nor before it is restored after a clean. A project whose
       file is gone (ProjectFile, removed or moved) is in GoneProjects while its list is there, which keeps its skills, and its record goes with its list.
+      Two folders of the same package at the same version are the same, as from two NuGet caches (a script or a container with a cache of its own,
+      NUGET_PACKAGES or RestorePackagesPath): by NuGet's layout, <id>/<version>/skills/, not by the folder; a folder that is not a package's, by itself.
     The layout of the lists is unchanged (a path on each line), as the older copies of the step read them; they do not read the folders in it.
   -->
   <UsingTask TaskName="AbstractionsUpdateAgentSkillsList" TaskFactory="RoslynCodeTaskFactory" AssemblyFile="$(MSBuildToolsPath)\Microsoft.Build.Tasks.Core.dll">
@@ -380,7 +382,7 @@ foreach (var other in Directory.GetFiles(sourcesFolder).Where(file => IsList(fil
     {
         var parts = line.Split('\t');
         string mine;
-        if (parts.Length != 2 || !sources.TryGetValue(parts[0], out mine) || string.Equals(mine, parts[1], StringComparison.OrdinalIgnoreCase))
+        if (parts.Length != 2 || !sources.TryGetValue(parts[0], out mine) || string.Equals(mine, parts[1], StringComparison.OrdinalIgnoreCase) || SamePackage(mine, parts[1]))
             continue;
         Microsoft.Build.Utilities.TaskItem group;
         if (!groups.TryGetValue(otherProject, out group))
@@ -435,6 +437,14 @@ void Add(Microsoft.Build.Utilities.TaskItem item, string name, string value)
     if (!values.Contains(value, StringComparer.OrdinalIgnoreCase))
         values.Add(value);
     item.SetMetadata(name, string.Join(", ", values));
+}
+
+// whether two folders are the same package at the same version, in NuGet's layout, as from two caches: the same skills, though the folders differ
+bool SamePackage(string mine, string theirs)
+{
+    var a = PackageOf(mine);
+    var b = PackageOf(theirs);
+    return a != null && b != null && string.Equals(a[0], b[0], StringComparison.OrdinalIgnoreCase) && string.Equals(a[1], b[1], StringComparison.OrdinalIgnoreCase);
 }
 
 // a package's folder in NuGet's layout, <id>/<version>/skills/, as its id and version; any other folder as it is
