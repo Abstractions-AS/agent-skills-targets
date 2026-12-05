@@ -2,7 +2,14 @@
 
 What changes for the people who use the package: what you can do now, what behaves differently, and what to change.
 
-## 1.0.3 (unreleased)
+## 1.0.4 (unreleased)
+
+### Fixed
+
+- **The documentation of the package depends on the stable documentation system** (`Abstractions.Documentation.Packaging` 1.0.0), where 1.0.3
+  depended on its release candidate. The package itself is unchanged.
+
+## 1.0.3 (2026-12-05)
 
 ### Changed
 
