@@ -2,7 +2,13 @@
 
 What changes for the people who use the package: what you can do now, what behaves differently, and what to change.
 
-## 1.0.2 (unreleased)
+## 1.0.3 (unreleased)
+
+### Changed
+
+- **The README says what is true from 1.0 on**: a repository floats the step at `1.*`, and `Abstractions.Conventions` requires 1.0.2.
+
+## 1.0.2 (2026-12-05)
 
 ### Fixed
 

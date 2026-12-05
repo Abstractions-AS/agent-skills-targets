@@ -71,9 +71,9 @@ The minimum that a package with skills requires is `1.0.0`: every version of 1.x
 need, which the changelog names; a fix reaches every repository anyway, as the repositories reference the step themselves, floating (below).
 
 A repository's own version of this package, in its `Directory.Packages.props`, is at least the minimum that the packages it uses require: a project gets
-both, and a lower one fails the restore with NU1605. `Abstractions.Conventions` requires `1.0.0` through 1.x.
+both, and a lower one fails the restore with NU1605. `Abstractions.Conventions` requires `1.0.2` (from 1.0.0-rc.6 on), for its fixes.
 
-A repository that publishes skills references it directly too, floating (`1.*-*` until 1.0, then `1.*`), private, from the root
+A repository that publishes skills references it directly too, floating (`1.*`), private, from the root
 `Directory.Build.props`, so that its own build has the newest step; the project that packs the skills keeps its dependency at the minimum (below) with
 `<PackageReference Update="Abstractions.AgentSkills.Targets" VersionOverride="1.0.0" PrivateAssets="none" />` in its project file.
 
